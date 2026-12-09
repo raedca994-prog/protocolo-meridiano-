@@ -1,0 +1,323 @@
+import asyncio
+import math
+import struct
+import time
+import zlib
+from dataclasses import dataclass
+from typing import Any, Dict, List, Tuple
+
+# Constantes físicas reales del planeta Tierra
+RADIO_TIERRA_KM = 6371.0
+VELOCIDAD_LUZ_AIRE_KM_MS = 299.792458     # ~300 km/ms (radio / enlace satelital)
+VELOCIDAD_FIBRA_KM_MS = 204.0             # ~204 km/ms (fibra óptica)
+NUM_TAJADAS = 8                           # 8 tajadas meridianas de 45° cada una
+
+
+def clamp(val: float, min_val: float = 0.0, max_val: float = 1.0) -> float:
+    """Mantiene cualquier métrica normalizada dentro del rango seguro [0.0, 1.0]."""
+    return max(min_val, min(max_val, val))
+
+
+@dataclass(frozen=True)
+class PaqueteCodigoBase:
+    """
+    Paquete binario universal de 25 bytes exactos:
+    - 2 bytes (H): dispositivo_id (0 - 65535)
+    - 1 byte  (B): tajada_id (bits 0..6) + flag de polo (bit 7)
+    - 16 bytes (4f): vector_estado (4 flotantes de 32 bits)
+    - 4 bytes (f): retardo_sincro_ms
+    - 2 bytes (H): crc16 de integridad contra ruido en transmisión
+    """
+    dispositivo_id: int
+    tajada_id: int
+    es_polo_norte: bool
+    vector_estado: Tuple[float, float, float, float]
+    retardo_sincro_ms: float
+    crc16: int = 0
+
+    def _empaquetar_cuerpo(self) -> bytes:
+        polo_flag = 1 if self.es_polo_norte else 0
+        tajada_byte = (self.tajada_id & 0x7F) | (polo_flag << 7)
+        return struct.pack(
+            "!HB4ff",
+            self.dispositivo_id,
+            tajada_byte,
+            *self.vector_estado,
+            self.retardo_sincro_ms,
+        )
+
+    def serializar_binario(self) -> bytes:
+        """Serializa el paquete completo en 25 bytes Big-Endian con CRC16 al final."""
+        cuerpo = self._empaquetar_cuerpo()
+        checksum = zlib.crc32(cuerpo) & 0xFFFF
+        return cuerpo + struct.pack("!H", checksum)
+
+    @classmethod
+    def deserializar_binario(cls, datos_binarios: bytes) -> "PaqueteCodigoBase":
+        """Desempaqueta y valida la integridad de los 25 bytes recibidos en el polo."""
+        if len(datos_binarios) != 25:
+            raise ValueError(f"Tamaño de paquete inválido: {len(datos_binarios)} bytes (se esperan 25).")
+
+        cuerpo = datos_binarios[:-2]
+        crc_recibido = struct.unpack("!H", datos_binarios[-2:])[0]
+        crc_calculado = zlib.crc32(cuerpo) & 0xFFFF
+
+        if crc_recibido != crc_calculado:
+            raise ValueError(
+                f"Fallo CRC16: recibido {crc_recibido:#06x}, calculado {crc_calculado:#06x}"
+            )
+
+        dev_id, tajada_byte, v0, v1, v2, v3, retardo = struct.unpack("!HB4ff", cuerpo)
+        tajada_id = tajada_byte & 0x7F
+        es_norte = bool((tajada_byte >> 7) & 1)
+
+        return cls(
+            dispositivo_id=dev_id,
+            tajada_id=tajada_id,
+            es_polo_norte=es_norte,
+            vector_estado=(v0, v1, v2, v3),
+            retardo_sincro_ms=retardo,
+            crc16=crc_recibido,
+        )
+
+
+class TraductorCodigoBase:
+    """Adapta señales heterogéneas de cualquier aparato al vector estándar de 4 dimensiones."""
+    @staticmethod
+    def traducir(tipo_hardware: str, datos_nativos: Dict[str, float]) -> Tuple[float, float, float, float]:
+        tipo = tipo_hardware.upper()
+        if tipo == "AUTO_ECU":
+            return (
+                clamp(datos_nativos.get("velocidad_kmh", 0.0) / 250.0),
+                clamp(datos_nativos.get("cpu_libre", 0.0)),
+                clamp(datos_nativos.get("bateria_v", 12.0) / 16.0),
+                clamp(datos_nativos.get("carga_motor", 0.0) / 100.0),
+            )
+        if tipo == "SMART_TV":
+            return (
+                0.0,
+                clamp(datos_nativos.get("npu_ociosa", 0.8)),
+                1.0,
+                clamp(datos_nativos.get("temperatura_c", 40.0) / 90.0),
+            )
+        if tipo == "SATELITE_LEO":
+            return (
+                clamp(datos_nativos.get("altitud_km", 550.0) / 2000.0),
+                clamp(datos_nativos.get("bateria_solar", 1.0)),
+                1.0,
+                clamp(datos_nativos.get("ancho_banda_gbps", 10.0) / 100.0),
+            )
+        return (
+            clamp(datos_nativos.get("p0", 0.0)),
+            clamp(datos_nativos.get("p1", 0.0)),
+            clamp(datos_nativos.get("p2", 0.0)),
+            clamp(datos_nativos.get("p3", 0.0)),
+        )
+
+
+class EnrutadorGeoespacialTajadas:
+    """Asigna tajada longitudinal (0..7), polo más cercano, distancia y tiempo de vuelo."""
+    @staticmethod
+    def calcular_enrutamiento(
+        lat: float, lon: float, medio: str = "AIRE"
+    ) -> Tuple[int, str, float, float]:
+        lon_normalizada = (lon + 180.0) % 360.0
+        tajada_id = int(lon_normalizada // (360.0 / NUM_TAJADAS)) % NUM_TAJADAS
+
+        es_norte = lat >= 0.0
+        polo_destino = "POLO_NORTE" if es_norte else "POLO_SUR"
+        lat_polo = 90.0 if es_norte else -90.0
+
+        # Distancia sobre el meridiano hacia el polo correspondiente (Haversine)
+        dlat = math.radians(lat_polo - lat)
+        a = math.sin(dlat / 2.0) ** 2
+        c = 2.0 * math.asin(math.sqrt(clamp(a)))
+        distancia_km = RADIO_TIERRA_KM * c
+
+        velocidad = VELOCIDAD_FIBRA_KM_MS if medio.upper() == "FIBRA" else VELOCIDAD_LUZ_AIRE_KM_MS
+        tiempo_viaje_ms = distancia_km / velocidad
+
+        return tajada_id, polo_destino, distancia_km, tiempo_viaje_ms
+
+
+class IATerminalPolar:
+    """Central receptora en el Polo que mide la llegada real de las 8 tajadas en fase."""
+    def __init__(self, nombre_polo: str):
+        self.nombre_polo = nombre_polo
+        self.cola_entrada: asyncio.Queue[Tuple[bytes, float]] = asyncio.Queue()
+        self.llegadas: List[Dict[str, Any]] = []
+        self.buffer_tajadas: Dict[int, List[PaqueteCodigoBase]] = {i: [] for i in range(NUM_TAJADAS)}
+
+    async def procesar_recepcion(self, t_inicio_ns: int, objetivo_ms: float, esperados: int):
+        """Escucha el canal binario hasta recibir todos los nodos asignados a este polo."""
+        for _ in range(esperados):
+            datos_binarios, t_llegada_ns = await self.cola_entrada.get()
+            paquete = PaqueteCodigoBase.deserializar_binario(datos_binarios)
+            t_real_ms = (t_llegada_ns - t_inicio_ns) / 1_000_000.0
+            error_ms = t_real_ms - objetivo_ms
+
+            self.buffer_tajadas[paquete.tajada_id].append(paquete)
+            self.llegadas.append({
+                "dispositivo_id": paquete.dispositivo_id,
+                "tajada": paquete.tajada_id,
+                "t_llegada_real_ms": t_real_ms,
+                "t_objetivo_ms": objetivo_ms,
+                "desvio_ms": error_ms,
+                "crc_hex": f"{paquete.crc16:#06x}",
+            })
+            self.cola_entrada.task_done()
+
+    def generar_reporte(self) -> Dict[str, Any]:
+        desvios = [abs(item["desvio_ms"]) for item in self.llegadas]
+        resumen_tajadas = {}
+        for tajada_id, paquetes in self.buffer_tajadas.items():
+            if paquetes:
+                n = len(paquetes)
+                vector_medio = tuple(
+                    round(sum(p.vector_estado[idx] for p in paquetes) / n, 4)
+                    for idx in range(4)
+                )
+                resumen_tajadas[f"tajada_{tajada_id}"] = {
+                    "nodos": n,
+                    "vector_promedio": vector_medio,
+                }
+
+        return {
+            "polo": self.nombre_polo,
+            "paquetes_recibidos": len(self.llegadas),
+            "tajadas_activas": sorted(k for k, v in self.buffer_tajadas.items() if v),
+            "desvio_medio_ms": round(sum(desvios) / len(desvios), 3) if desvios else 0.0,
+            "desvio_max_ms": round(max(desvios), 3) if desvios else 0.0,
+            "detalle_llegadas": sorted(self.llegadas, key=lambda x: x["tajada"]),
+            "estado_enjambre": resumen_tajadas,
+        }
+
+
+async def transmitir_nodo_asincrono(
+    paquete: PaqueteCodigoBase,
+    tiempo_viaje_ms: float,
+    terminal_destino: IATerminalPolar,
+):
+    """
+    Ejecuta el ciclo físico real de un nodo:
+    1) Espera su retardo calculado de sincronización de fase.
+    2) Empaqueta a 25 bytes con CRC16.
+    3) Simula el tiempo de vuelo por onda/fibra hasta el polo.
+    """
+    if paquete.retardo_sincro_ms > 0:
+        await asyncio.sleep(paquete.retardo_sincro_ms / 1000.0)
+
+    trama_binaria = paquete.serializar_binario()
+    await asyncio.sleep(tiempo_viaje_ms / 1000.0)
+
+    t_llegada_ns = time.perf_counter_ns()
+    await terminal_destino.cola_entrada.put((trama_binaria, t_llegada_ns))
+
+
+async def simular_red_planetaria():
+    print("=== SIMULACIÓN ASÍNCRONA REAL: 8 TAJADAS PLANETARIAS + CONVERGENCIA POLAR ===\n")
+
+    terminales = {
+        "POLO_NORTE": IATerminalPolar("POLO_NORTE"),
+        "POLO_SUR": IATerminalPolar("POLO_SUR"),
+    }
+
+    # Nodos distribuidos en las 8 tajadas del planeta (0..7)
+    # Formato: (nombre, tipo, metricas, lat, lon, medio, id_16bits)
+    nodos_globales = [
+        ("Honolulu (T0)",     "SATELITE_LEO", {"altitud_km": 600, "bateria_solar": 0.95, "ancho_banda_gbps": 50},   21.30, -157.85, "AIRE",  1000),
+        ("CDMX (T1)",         "SMART_TV",     {"npu_ociosa": 0.85, "temperatura_c": 42},                            19.43,  -99.13, "FIBRA", 1001),
+        ("Posadas (T2)",      "AUTO_ECU",     {"velocidad_kmh": 110, "cpu_libre": 0.50, "bateria_v": 13.4, "carga_motor": 55}, -27.36, -55.89, "AIRE",  1002),
+        ("Ushuaia (T2)",      "AUTO_ECU",     {"velocidad_kmh": 80,  "cpu_libre": 0.70, "bateria_v": 12.9, "carga_motor": 35}, -54.80, -68.30, "AIRE",  1003),
+        ("Dakar (T3)",        "SMART_TV",     {"npu_ociosa": 0.90, "temperatura_c": 48},                            14.71,  -17.46, "AIRE",  1004),
+        ("Johannesburgo (T4)","AUTO_ECU",     {"velocidad_kmh": 95,  "cpu_libre": 0.60, "bateria_v": 13.1, "carga_motor": 45}, -26.20,  28.04, "FIBRA", 1005),
+        ("El Cairo (T4)",     "SMART_TV",     {"npu_ociosa": 0.75, "temperatura_c": 46},                            30.04,   31.23, "FIBRA", 1006),
+        ("Mumbai (T5)",       "SATELITE_LEO", {"altitud_km": 550, "bateria_solar": 0.99, "ancho_banda_gbps": 70},   19.07,   72.87, "AIRE",  1007),
+        ("Perth (T6)",        "AUTO_ECU",     {"velocidad_kmh": 100, "cpu_libre": 0.55, "bateria_v": 13.5, "carga_motor": 50}, -31.95, 115.86, "AIRE",  1008),
+        ("Pekín (T6)",        "SMART_TV",     {"npu_ociosa": 0.92, "temperatura_c": 39},                            39.90,  116.40, "FIBRA", 1009),
+        ("Sídney (T7)",       "SMART_TV",     {"npu_ociosa": 0.88, "temperatura_c": 41},                           -33.86,  151.20, "FIBRA", 1010),
+        ("Tokio (T7)",        "SATELITE_LEO", {"altitud_km": 580, "bateria_solar": 0.97, "ancho_banda_gbps": 85},   35.67,  139.65, "AIRE",  1011),
+    ]
+
+    # 1. Traducción y cálculo de enrutamiento agrupado por polo
+    preparados: Dict[str, List[Dict[str, Any]]] = {"POLO_NORTE": [], "POLO_SUR": []}
+
+    for nombre, tipo, metricas, lat, lon, medio, dev_id in nodos_globales:
+        vector = TraductorCodigoBase.traducir(tipo, metricas)
+        tajada, polo, dist_km, t_vuelo_ms = EnrutadorGeoespacialTajadas.calcular_enrutamiento(lat, lon, medio)
+        preparados[polo].append({
+            "nombre": nombre,
+            "dev_id": dev_id,
+            "tajada": tajada,
+            "polo": polo,
+            "dist_km": dist_km,
+            "t_vuelo_ms": t_vuelo_ms,
+            "vector": vector,
+            "medio": medio,
+        })
+
+    # 2. Calcular la ventana objetivo de cada polo (el viaje más largo fija el pulso de fase)
+    objetivos_polo: Dict[str, float] = {}
+    for polo, lista in preparados.items():
+        if not lista:
+            objetivos_polo[polo] = 0.0
+            continue
+        t_max = max(n["t_vuelo_ms"] for n in lista)
+        objetivos_polo[polo] = t_max
+        print(f"[{polo}] Ventana de convergencia: {t_max:.3f} ms ({len(lista)} nodos)")
+        for n in lista:
+            n["retardo_ms"] = t_max - n["t_vuelo_ms"]
+            print(
+                f"  - {n['nombre']:<19} | Tajada {n['tajada']} | {n['medio']:<5} | "
+                f"Dist: {n['dist_km']:>7.1f} km | Vuelo: {n['t_vuelo_ms']:>6.2f} ms | "
+                f"Espera: {n['retardo_ms']:>6.2f} ms"
+            )
+    print()
+
+    # 3. Lanzamiento simultáneo real en asyncio
+    t_inicio_ns = time.perf_counter_ns()
+    tareas = []
+
+    for polo, lista in preparados.items():
+        if not lista:
+            continue
+        terminal = terminales[polo]
+        tareas.append(
+            asyncio.create_task(
+                terminal.procesar_recepcion(t_inicio_ns, objetivos_polo[polo], len(lista))
+            )
+        )
+        for n in lista:
+            paquete = PaqueteCodigoBase(
+                dispositivo_id=n["dev_id"],
+                tajada_id=n["tajada"],
+                es_polo_norte=(polo == "POLO_NORTE"),
+                vector_estado=n["vector"],
+                retardo_sincro_ms=n["retardo_ms"],
+            )
+            tareas.append(
+                asyncio.create_task(
+                    transmitir_nodo_asincrono(paquete, n["t_vuelo_ms"], terminal)
+                )
+            )
+
+    await asyncio.gather(*tareas)
+
+    # 4. Reporte de precisión de fase y márgenes de error del sistema operativo
+    for polo, terminal in terminales.items():
+        reporte = terminal.generar_reporte()
+        print(f"=== RESULTADO EN TERMINAL {polo} ===")
+        print(f"Tajadas recibidas en paralelo: {reporte['tajadas_activas']}")
+        print(f"Desvío medio de fase: {reporte['desvio_medio_ms']} ms | Desvío máximo: {reporte['desvio_max_ms']} ms")
+        for item in reporte["detalle_llegadas"]:
+            print(
+                f"  Tajada {item['tajada']} | ID {item['dispositivo_id']} | "
+                f"Objetivo: {item['t_objetivo_ms']:.2f} ms | "
+                f"Real: {item['t_llegada_real_ms']:.2f} ms | "
+                f"Error: {item['desvio_ms']:+.2f} ms | CRC: {item['crc_hex']}"
+            )
+        print()
+
+
+if __name__ == "__main__":
+    asyncio.run(simular_red_planetaria())
